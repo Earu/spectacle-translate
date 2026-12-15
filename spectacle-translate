@@ -1,0 +1,650 @@
+#!/usr/bin/env python3
+import argparse
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+
+import cv2
+import numpy as np
+import onnxruntime
+import requests
+from PIL import Image, ImageDraw, ImageFont
+
+APP = "spectacle-translate"
+CONFIG_PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), APP, "config.json")
+DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), APP)
+DEFAULTS = {
+    "ollama_url": "http://localhost:11434",
+    "model": "gemma3",
+    "target_language": "English",
+    "timeout": 60,
+    "parallel": 1,
+    "temperature": 0,
+    "chunk_blocks": 10,
+    "chunk_chars": 600,
+    "font": "",
+    "font_family": "Noto Sans CJK JP",
+    "models_dir": "",
+    "max_side": 2560,
+    "min_confidence": 0.6,
+    "capture_command": ["spectacle", "-r", "-b", "-n", "-o", "{output}"],
+    "clipboard_command": ["wl-copy", "--type", "image/png"],
+    "notifications": True,
+}
+WEIGHTS = ("Regular", "Medium", "Bold", "Black")
+DEBUG = False
+
+
+def debug(*parts):
+    if DEBUG:
+        print(*parts, file=sys.stderr)
+
+
+def load_config(path=None):
+    cfg = dict(DEFAULTS)
+    if path or os.path.exists(CONFIG_PATH):
+        path = path or CONFIG_PATH
+        with open(path) as f:
+            user = json.load(f)
+        unknown = set(user) - set(DEFAULTS)
+        if unknown:
+            raise SystemExit(f"{path}: unknown keys: {', '.join(sorted(unknown))}")
+        cfg.update(user)
+    cfg["models_dir"] = os.path.expanduser(cfg["models_dir"] or DATA_DIR)
+    cfg["font"] = os.path.expanduser(cfg["font"])
+    return cfg
+
+
+def font_face(cfg):
+    return cfg["font_family"], cfg["font"]
+
+
+class Notifier:
+    def __init__(self, enabled):
+        self.enabled = enabled
+        self.id = None
+
+    def send(self, body, urgency="normal", timeout=None, final=False):
+        if not self.enabled:
+            print(body, file=sys.stderr)
+            return
+        cmd = ["notify-send", "-a", "Spectacle Translate", "-i", "preferences-desktop-locale", "-u", urgency, "-p"]
+        if final:
+            self.close()
+        else:
+            cmd += ["-h", "boolean:transient:true"]
+            if self.id:
+                cmd += ["-r", self.id]
+        if timeout is not None:
+            cmd += ["-t", str(timeout)]
+        out = subprocess.run(cmd + ["Spectacle Translate", body], capture_output=True, text=True)
+        self.id = None if final else out.stdout.strip() or self.id
+
+    def close(self):
+        if self.id:
+            subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications",
+                            "--method", "org.freedesktop.Notifications.CloseNotification", self.id], capture_output=True)
+            self.id = None
+
+
+@lru_cache(maxsize=None)
+def font_file(weight, face):
+    family, path = face
+    if path:
+        return path, 0
+    out = subprocess.run(["fc-match", "-f", "%{file}\n%{index}\n%{family[0]}", f"{family}:style={weight}"], capture_output=True, text=True).stdout.split("\n")
+    if len(out) == 3 and out[2].startswith(family):
+        return out[0], int(out[1] or 0)
+    out = subprocess.run(["fc-match", "-f", "%{file}\n%{index}", f"sans-serif:style={weight}"], capture_output=True, text=True).stdout.split("\n")
+    return out[0], int(out[1] or 0)
+
+
+@lru_cache(maxsize=None)
+def font(weight, size, face):
+    path, index = font_file(weight, face)
+    return ImageFont.truetype(path, max(1, int(size)), index=index)
+
+
+def session(cfg, name):
+    return onnxruntime.InferenceSession(os.path.join(cfg["models_dir"], name), providers=["CPUExecutionProvider"])
+
+
+def detect_lines(cfg, img):
+    h, w = img.shape[:2]
+    scale = min(cfg["max_side"] / max(h, w), 2.0 if max(h, w) < 800 else 1.0)
+    nh, nw = max(32, round(h * scale / 32) * 32), max(32, round(w * scale / 32) * 32)
+    x = cv2.resize(img[:, :, ::-1], (nw, nh)).astype(np.float32) / 255.0
+    x = (x - np.array([0.485, 0.456, 0.406], np.float32)) / np.array([0.229, 0.224, 0.225], np.float32)
+    prob = session(cfg, "det.onnx").run(None, {"x": x.transpose(2, 0, 1)[None]})[0][0, 0]
+    contours, _ = cv2.findContours((prob > 0.2).astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    sx, sy = w / nw, h / nh
+    boxes = []
+    for c in contours:
+        bx, by, bw, bh = cv2.boundingRect(c)
+        if min(bw, bh) < 3:
+            continue
+        mask = np.zeros((bh, bw), np.uint8)
+        cv2.fillPoly(mask, [c - (bx, by)], 1)
+        if cv2.mean(prob[by:by + bh, bx:bx + bw], mask)[0] < 0.45:
+            continue
+        d = bw * bh * 1.4 / (2 * (bw + bh))
+        x1, y1 = max(0, int((bx - d) * sx)), max(0, int((by - d) * sy))
+        x2, y2 = min(w, int((bx + bw + d) * sx)), min(h, int((by + bh + d) * sy))
+        boxes.append([x1, y1, x2, y2])
+    boxes.sort(key=lambda b: (b[1], b[0]))
+    return boxes
+
+
+def ollama(cfg, prompt, max_tokens):
+    start = time.monotonic()
+    r = requests.post(cfg["ollama_url"].rstrip("/") + "/api/chat", json={
+        "model": cfg["model"],
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        "options": {"temperature": cfg["temperature"], "num_predict": max_tokens},
+    }, timeout=cfg["timeout"])
+    r.raise_for_status()
+    data = r.json()
+    debug(f"ollama {time.monotonic() - start:.1f}s prompt_tokens={data.get('prompt_eval_count')} out_tokens={data.get('eval_count')} {data.get('done_reason')}")
+    return data["message"]["content"]
+
+
+def oriented(img, box, k):
+    x1, y1, x2, y2 = box
+    return np.ascontiguousarray(np.rot90(img[y1:y2, x1:x2], k))
+
+
+def recognize(cfg, img, boxes):
+    with open(os.path.join(cfg["models_dir"], "rec_dict.txt"), encoding="utf-8") as f:
+        chars = [""] + f.read().split("\n") + [" "]
+    rec = session(cfg, "rec.onnx")
+    jobs = []
+    for i, (x1, y1, x2, y2) in enumerate(boxes):
+        for k in ((1, -1) if y2 - y1 >= 1.5 * (x2 - x1) else (0,)):
+            c = oriented(img, (x1, y1, x2, y2), k)
+            nw = max(16, round(48 * c.shape[1] / c.shape[0]))
+            c = cv2.resize(np.ascontiguousarray(c[:, :, ::-1]), (nw, 48)).astype(np.float32)
+            jobs.append((i, k, ((c / 255.0 - 0.5) / 0.5).transpose(2, 0, 1)))
+    results = [("", 0.0, 0)] * len(boxes)
+    jobs.sort(key=lambda j: j[2].shape[2])
+    for n in range(0, len(jobs), 8):
+        batch_jobs = jobs[n:n + 8]
+        width = max(j[2].shape[2] for j in batch_jobs)
+        batch = np.zeros((len(batch_jobs), 3, 48, width), np.float32)
+        for b, (_, _, crop) in enumerate(batch_jobs):
+            batch[b, :, :, :crop.shape[2]] = crop
+        out = rec.run(None, {"x": batch})[0]
+        for b, (i, k, _) in enumerate(batch_jobs):
+            seq, probs = out[b].argmax(1), out[b].max(1)
+            keep = [p for p, c in enumerate(seq) if c and (p == 0 or c != seq[p - 1])]
+            text = "".join(chars[seq[p]] for p in keep).strip()
+            conf = float(np.mean(probs[keep])) if keep else 0.0
+            if conf > results[i][1]:
+                results[i] = (text, conf, k)
+    return results
+
+
+def crop_colors(crop):
+    ring = np.concatenate([crop[0], crop[-1], crop[:, 0], crop[:, -1]]).astype(np.int32)
+    bg = np.median(ring, axis=0)
+    region = crop.reshape(-1, 3).astype(np.int32)
+    dist = np.linalg.norm(region - bg, axis=1)
+    fg = np.median(region[dist >= np.percentile(dist, 90)], axis=0)
+    if np.linalg.norm(fg - bg) < 60:
+        fg = np.array([0, 0, 0]) if bg.mean() > 128 else np.array([255, 255, 255])
+    return bg, fg
+
+
+def coverage(crop, bg, fg):
+    return np.clip(np.linalg.norm(crop.astype(np.float32) - bg, axis=2) / max(1.0, float(np.linalg.norm(fg - bg))), 0, 1)
+
+
+def ink_bounds(ink):
+    rows, cols = np.nonzero(ink.sum(axis=1))[0], np.nonzero(ink.sum(axis=0))[0]
+    if not len(rows):
+        return None
+    return cols[0], rows[0], cols[-1] + 1, rows[-1] + 1
+
+
+def drop_border(ink):
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    h, w = ink.shape
+    comps = list(range(1, n))
+    if len(comps) < 2:
+        return ink
+    x, y, cw, ch = stats[:, 0], stats[:, 1], stats[:, 2], stats[:, 3]
+    vertical_touch = {i for i in comps if y[i] == 0 or y[i] + ch[i] == h}
+    side_touch = {i for i in comps if x[i] == 0 or x[i] + cw[i] == w}
+    ref = [i for i in comps if i not in vertical_touch | side_touch] or comps
+    band_top, band_bottom = np.median([y[i] for i in ref]), np.median([y[i] + ch[i] for i in ref])
+    keep = []
+    for i in comps:
+        overlap = max(0.0, min(y[i] + ch[i], band_bottom) - max(y[i], band_top))
+        if i in vertical_touch | side_touch and overlap < 0.5 * ch[i]:
+            continue
+        if i in side_touch and stats[i, cv2.CC_STAT_AREA] / (cw[i] * ch[i]) > 0.55:
+            others = [j for j in comps if j != i]
+            gap = min(x[j] for j in others) - (x[i] + cw[i]) if x[i] == 0 else x[i] - max(x[j] + cw[j] for j in others)
+            if gap > 0.2 * h:
+                continue
+        keep.append(i)
+    return np.isin(labels, keep) if keep else ink
+
+
+def strip_marks(ink, line_h):
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    comps = list(range(1, n))
+    if len(comps) < 2:
+        return ink
+    keep = set(comps)
+    lefts = {i: stats[i, cv2.CC_STAT_LEFT] for i in comps}
+    rights = {i: stats[i, cv2.CC_STAT_LEFT] + stats[i, cv2.CC_STAT_WIDTH] for i in comps}
+    first, last = min(comps, key=lambda i: lefts[i]), max(comps, key=lambda i: rights[i])
+    for end in {first, last}:
+        x, y, w, h, area = stats[end]
+        others = [i for i in comps if i != end]
+        gap = min(lefts[i] for i in others) - (x + w) if end == first else x - max(rights[i] for i in others)
+        tallest = max(stats[i, cv2.CC_STAT_HEIGHT] for i in others)
+        if area / (w * h) > 0.6 and 0.7 < w / h < 1.4 and h > 1.1 * tallest and gap > 0.2 * line_h:
+            keep.discard(end)
+    return np.isin(labels, list(keep))
+
+
+@lru_cache(maxsize=4096)
+def rendered_metrics(text, weight, size, face):
+    f = font(weight, size, face)
+    l, t, r, b = f.getbbox(text)
+    canvas = Image.new("L", (max(1, r - l + 4), max(1, b - t + 4)))
+    ImageDraw.Draw(canvas).text((2 - l, 2 - t), text, font=f, fill=255)
+    cov = np.asarray(canvas, np.float32) / 255.0
+    bounds = ink_bounds(cov > 0.3)
+    if not bounds:
+        return 0.0, 0.0
+    x1, y1, x2, y2 = bounds
+    return float(cov[y1:y2, x1:x2].mean()), float(y2 - y1)
+
+
+def analyze(cfg, img, boxes, results):
+    face = font_face(cfg)
+    lines = []
+    for box, (text, conf, k) in zip(boxes, results):
+        if not text or conf < cfg["min_confidence"] or (len(text) == 1 and conf < 0.95):
+            debug(f"dropped {box} {text!r} confidence={conf:.2f}")
+            continue
+        crop = oriented(img, box, k)
+        bg, fg = crop_colors(crop)
+        cov = coverage(crop, bg, fg)
+        ink = strip_marks(drop_border(cov > 0.3), crop.shape[0])
+        bounds = ink_bounds(ink)
+        if not bounds:
+            continue
+        gx1, gy1, gx2, gy2 = bounds
+        gh = gy2 - gy1
+        _, ref_h = rendered_metrics(text, "Regular", 100, face)
+        size = max(6.0, min(400.0, gh * 100 / ref_h)) if ref_h else float(gh)
+        text_cov = cov * cv2.dilate(ink.astype(np.uint8), np.ones((3, 3), np.uint8))
+        measured = float(text_cov[gy1:gy2, gx1:gx2].mean())
+        weight = min(WEIGHTS, key=lambda w: abs(rendered_metrics(text, w, round(size), face)[0] - measured))
+        if weight == "Black" and size < 18:
+            weight = "Bold"
+        line = {"box": box, "text": text, "k": k, "bg": bg, "fg": fg, "size": size, "weight": weight, "glyph": bounds,
+                "mask": np.ascontiguousarray(np.rot90(ink, -k))}
+        if k == 0:
+            x1, y1 = box[0], box[1]
+            line["g"] = (x1 + gx1, y1 + gy1, x1 + gx2, y1 + gy2)
+        debug(f"line {box} k={k} glyph={tuple(int(v) for v in bounds)} size={size:.1f} {weight} {text!r}")
+        lines.append(line)
+    return lines
+
+
+def wide(ch):
+    return ord(ch) >= 0x2E80
+
+
+def first_unit(text):
+    text = text.strip()
+    if not text:
+        return ""
+    return text[0] if wide(text[0]) else text.split()[0]
+
+
+def continues(block, line, face):
+    last = block["lines"][-1]
+    if last["k"] or line["k"] or last["weight"] != line["weight"]:
+        return False
+    s, ls = line["size"], last["size"]
+    if not 0.8 < s / ls < 1.25:
+        return False
+    lx1, ly1, lx2, ly2 = last["g"]
+    x1, y1, x2, y2 = line["g"]
+    if not -0.2 * s < y1 - ly2 < 1.0 * min(s, ls) or abs(x1 - lx1) > 0.6 * s:
+        return False
+    right = max(l["g"][2] for l in block["lines"]) if len(block["lines"]) > 1 else max(lx2, x2)
+    f = font(line["weight"], round(s), face)
+    unit = first_unit(line["text"])
+    space = 0 if wide(last["text"][-1]) and wide(unit[:1] or "a") else f.getlength(" ")
+    return lx2 + space + f.getlength(unit) > right + 0.1 * s
+
+
+def group_blocks(lines, face):
+    blocks = []
+    for line in sorted(lines, key=lambda l: (l["box"][1], l["box"][0])):
+        for b in reversed(blocks):
+            if continues(b, line, face):
+                b["lines"].append(line)
+                b["text"] += ("" if wide(b["text"][-1]) and wide(line["text"][0]) else " ") + line["text"]
+                break
+        else:
+            blocks.append({"lines": [line], "text": line["text"]})
+    for b in blocks:
+        b["size"] = float(np.median([l["size"] for l in b["lines"]]))
+        b["weight"] = b["lines"][0]["weight"]
+    return blocks
+
+
+def translate_chunk(cfg, items, context=""):
+    keys = list(items)
+    numbered = "\n".join(f"{n + 1}| {items[k]}" for n, k in enumerate(keys))
+    prompt = (
+        f"TRANSLATION TASK: translate each numbered line below to {cfg['target_language']}.\n"
+        "The lines are text blocks from one screenshot, so use the others as context. "
+        "They come from OCR and may contain misread look-alike characters: translate the intended words. "
+        "Keep URLs, numbers, code and proper names as they are. "
+        "A line already in the target language is returned unchanged. Plain text only, no markdown.\n"
+        f'Answer with exactly {len(keys)} lines, one per input line, in the same order, formatted as "<number>| <translation>", and nothing else.\n'
+        + (f"\nOther text in the same screenshot, for context only: {context}\n" if context else "")
+        + "\n=== START OF TEXT TO TRANSLATE ===\n"
+        f"{numbered}\n"
+        "=== END OF TEXT TO TRANSLATE ==="
+    )
+    out = {}
+    for line in ollama(cfg, prompt, 200 + 4 * len(numbered)).splitlines():
+        m = re.match(r"\s*(\d+)\s*\|\s*(.*\S)", line)
+        if m and 1 <= int(m.group(1)) <= len(keys):
+            out[keys[int(m.group(1)) - 1]] = re.sub(r"(\*{1,2}|__)(\S(?:.*?\S)?)\1", r"\2", m.group(2))
+    missing = {k: v for k, v in items.items() if k not in out}
+    if missing and len(items) > 1:
+        debug(f"chunk came back without {list(missing)}, retrying them one by one")
+        context = context or " / ".join(items.values())[:400]
+        for k, v in missing.items():
+            out.update(translate_chunk(cfg, {k: v}, context))
+    return {k: out.get(k, v) for k, v in items.items()}
+
+
+def translate_blocks(cfg, blocks):
+    chunks, cur, size = [], {}, 0
+    for i, b in enumerate(blocks):
+        if cur and (len(cur) >= cfg["chunk_blocks"] or size + len(b["text"]) > cfg["chunk_chars"]):
+            chunks.append(cur)
+            cur, size = {}, 0
+        cur[str(i)] = b["text"]
+        size += len(b["text"])
+    chunks.append(cur)
+    with ThreadPoolExecutor(cfg["parallel"]) as pool:
+        results = {}
+        for out in pool.map(lambda c: translate_chunk(cfg, c), chunks):
+            results.update(out)
+    for i, b in enumerate(blocks):
+        b["translation"] = results[str(i)]
+    retry = {str(i): b["text"] for i, b in enumerate(blocks) if unchanged(b) and (len(b["text"].split()) >= 4 or wide(b["text"][0]))}
+    if retry:
+        debug(f"retrying {len(retry)} blocks that came back unchanged")
+        for k, v in translate_chunk(cfg, retry).items():
+            blocks[int(k)]["translation"] = v
+
+
+def unchanged(b):
+    norm = lambda s: re.sub(r"\s+", "", s).casefold()
+    return norm(b["translation"]) == norm(b["text"])
+
+
+def ring_std(img, box):
+    x1, y1, x2, y2 = box
+    ring = np.concatenate([img[y1, x1:x2], img[y2 - 1, x1:x2], img[y1:y2, x1], img[y1:y2, x2 - 1]]).astype(np.float32)
+    return ring.std(axis=0).max()
+
+
+def text_pixels(img, line):
+    h, w = img.shape[:2]
+    bx1, by1, bx2, by2 = line["box"]
+    m = int(0.35 * line["size"])
+    x1, y1, x2, y2 = max(0, bx1 - m), max(0, by1 - m), min(w, bx2 + m), min(h, by2 + m)
+    ink = coverage(img[y1:y2, x1:x2], line["bg"], line["fg"]) > 0.15
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    seed = np.zeros_like(ink)
+    seed[by1 - y1:by2 - y1, bx1 - x1:bx2 - x1] = line["mask"]
+    hit = set(np.unique(labels[seed & ink])) - {0}
+    if line["k"] == 0:
+        small = (0.3 * line["size"]) ** 2
+        rh, rw = ink.shape
+        for i in range(1, n):
+            cx, cy, cw, ch, area = stats[i]
+            clipped = cx == 0 or cy == 0 or cx + cw == rw or cy + ch == rh
+            if not clipped and cx >= bx1 - x1 and cx + cw <= bx2 - x1 and area <= small:
+                hit.add(i)
+    ink = np.isin(labels, list(hit))
+    mask = cv2.dilate(ink.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=2)
+    return (x1, y1, x2, y2), mask.astype(bool)
+
+
+def erase_text(img, blocks):
+    out = img.copy()
+    inpaint = np.zeros(img.shape[:2], np.uint8)
+    for b in blocks:
+        for line in b["lines"]:
+            flat = ring_std(img, line["box"]) < 4
+            (x1, y1, x2, y2), mask = text_pixels(img, line)
+            if flat:
+                out[y1:y2, x1:x2][mask] = line["bg"].astype(np.uint8)
+            else:
+                inpaint[y1:y2, x1:x2][mask] = 255
+    return cv2.inpaint(out, inpaint, 3, cv2.INPAINT_TELEA) if inpaint.any() else out
+
+
+def bg_run(img, box, bg, step):
+    x1, y1, x2, y2 = box
+    w = img.shape[1]
+    row = img[(y1 + y2) // 2].astype(np.int32)
+    x, n = (x2 if step > 0 else x1 - 1), 0
+    while 0 <= x < w and np.linalg.norm(row[x] - bg) < 30:
+        x += step
+        n += 1
+    return n, not (0 <= x < w)
+
+
+def flow(text, f, widths):
+    cjk = " " not in text.strip()
+    units = list(text) if cjk else text.split()
+    lines, cur = [], ""
+    for u in units:
+        cand = u if not cur else cur + ("" if cjk else " ") + u
+        if f.getlength(cand) <= widths[min(len(lines), len(widths) - 1)] or not cur:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = u
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def fit_single(text, weight, size, width, face, floor=0.7):
+    s = size
+    while s >= max(7, size * floor):
+        f = font(weight, round(s), face)
+        if f.getlength(text) <= width:
+            return f
+        s -= 1
+    return None
+
+
+def draw_vertical(out, b, face):
+    line = b["lines"][0]
+    k = line["k"]
+    x1, y1, x2, y2 = line["box"]
+    gx1, gy1, gx2, gy2 = line["glyph"]
+    oh, ow = (x2 - x1, y2 - y1)
+    canvas = Image.new("RGBA", (ow, oh), (0, 0, 0, 0))
+    f = fit_single(b["translation"], b["weight"], b["size"], ow - 2, face, 0.5) or font(b["weight"], round(b["size"] * 0.5), face)
+    ImageDraw.Draw(canvas).text(((gx1 + gx2) / 2, (gy1 + gy2) / 2), b["translation"], font=f, fill=tuple(int(c) for c in line["fg"]) + (255,), anchor="mm")
+    rotated = Image.fromarray(np.ascontiguousarray(np.rot90(np.asarray(canvas), -k)))
+    out.alpha_composite(rotated, (x1, y1))
+
+
+def text_beside(box, reach, boxes):
+    x1, y1, x2, y2 = box
+    return any(o is not box and x2 - 2 <= o[0] <= x2 + reach + 2 and min(y2, o[3]) - max(y1, o[1]) > 0.5 * (y2 - y1) for o in boxes)
+
+
+def draw_horizontal(img, draw, b, face, boxes):
+    lines = b["lines"]
+    first = lines[0]
+    fill = tuple(int(c) for c in first["fg"])
+    text, size, weight = b["translation"], b["size"], b["weight"]
+    n = len(lines)
+
+    if n == 1:
+        box = first["box"]
+        gx1, gy1, gx2, gy2 = first["g"]
+        right, right_edge = bg_run(img, box, first["bg"], 1)
+        left, left_edge = bg_run(img, box, first["bg"], -1)
+        centered = not left_edge and not right_edge and max(left, right) < 2.5 * size and abs(left - right) <= 0.2 * (left + right) + 4
+        flush_right = not centered and not right_edge and right < 0.8 * size and left > right and not text_beside(box, right, boxes)
+        if centered:
+            avail = box[2] - box[0] + 2 * max(0, min(left, right) - 4)
+        elif flush_right:
+            avail = gx2 - box[0] + max(0, left - 4)
+        else:
+            avail = box[2] - gx1 + max(0, right - 4)
+        f = fit_single(text, weight, size, avail, face, 0.85 if not (centered or flush_right) else 0.7)
+        if not f and not (centered or flush_right) and left > 0.5 * size:
+            flush_right = True
+            f = fit_single(text, weight, size, gx2 - box[0] + min(left - 4, 3 * size), face)
+        if not f and not centered:
+            flush_right = False
+            f = fit_single(text, weight, size, box[2] - gx1 + max(0, right - 4), face)
+        if f:
+            cy = (gy1 + gy2) / 2
+            if centered:
+                draw.text(((box[0] + box[2]) / 2, cy), text, font=f, fill=fill, anchor="mm")
+            elif flush_right:
+                draw.text((gx2, cy), text, font=f, fill=fill, anchor="rm")
+            else:
+                draw.text((gx1, cy), text, font=f, fill=fill, anchor="lm")
+            return
+
+    lefts = [l["g"][0] for l in lines]
+    lefts = [min(lefts) if x - min(lefts) < 0.6 * size else x for x in lefts]
+    rights = [l["box"][2] for l in lines]
+    if n > 1:
+        rights[-1] = max(rights[-1], rights[-2])
+    widths = [r - x for x, r in zip(lefts, rights)]
+    centers = [(l["g"][1] + l["g"][3]) / 2 for l in lines]
+    pitch = (centers[-1] - centers[0]) / (n - 1) if n > 1 else size * 1.3
+    s = size
+    while True:
+        f = font(weight, round(s), face)
+        out_lines = flow(text, f, widths)
+        if len(out_lines) <= n or s <= max(7, size * 0.55):
+            break
+        s -= 1
+    if len(out_lines) > n and n == 1:
+        pitch = sum(f.getmetrics()) * 1.1
+        centers = [centers[0] - pitch * (len(out_lines) - 1) / 2]
+    for k, line in enumerate(out_lines):
+        cy = centers[k] if k < n else centers[-1] + pitch * (k - n + 1)
+        draw.text((lefts[min(k, n - 1)], cy), line, font=f, fill=fill, anchor="lm")
+
+
+def render(cfg, img, blocks, boxes):
+    out = Image.fromarray(erase_text(img, blocks)).convert("RGBA")
+    draw = ImageDraw.Draw(out)
+    face = font_face(cfg)
+    for b in blocks:
+        if b["lines"][0]["k"]:
+            draw_vertical(out, b, face)
+        else:
+            draw_horizontal(img, draw, b, face, boxes)
+    return out.convert("RGB")
+
+
+def capture(cfg):
+    fd, path = tempfile.mkstemp(prefix=APP + "-", suffix=".png")
+    os.close(fd)
+    r = subprocess.run([a.replace("{output}", path) for a in cfg["capture_command"]])
+    if r.returncode != 0 or os.path.getsize(path) == 0:
+        os.unlink(path)
+        return None
+    return path
+
+
+def main():
+    p = argparse.ArgumentParser(prog=APP, description="Translate the text in a screenshot and copy the translated image to the clipboard.")
+    p.add_argument("image", nargs="?", help="image to translate; omitted, a region is captured with Spectacle")
+    p.add_argument("-t", "--to", help="target language, overrides the config")
+    p.add_argument("-m", "--model", help="Ollama model, overrides the config")
+    p.add_argument("-c", "--config", help=f"config file (default {CONFIG_PATH})")
+    p.add_argument("-o", "--output", help="write the result to this file instead of the clipboard")
+    p.add_argument("-q", "--quiet", action="store_true", help="print progress to stderr instead of notifications")
+    p.add_argument("--debug", action="store_true", help="print detected lines and translations")
+    args = p.parse_args()
+
+    global DEBUG
+    DEBUG = args.debug
+    cfg = load_config(args.config)
+    if args.to:
+        cfg["target_language"] = args.to
+    if args.model:
+        cfg["model"] = args.model
+    note = Notifier(cfg["notifications"] and not args.quiet)
+
+    path, captured = args.image, False
+    if not path:
+        path, captured = capture(cfg), True
+        if not path:
+            return 1
+    try:
+        img = np.array(Image.open(path).convert("RGB"))
+        note.send("Detecting text...")
+        boxes = detect_lines(cfg, img)
+        lines = analyze(cfg, img, boxes, recognize(cfg, img, boxes)) if boxes else []
+        blocks = group_blocks(lines, font_face(cfg))
+        if not blocks:
+            note.send("No readable text found in the image.", timeout=4000, final=True)
+            return 1
+        note.send(f"Translating to {cfg['target_language']}...")
+        translate_blocks(cfg, blocks)
+        for b in blocks:
+            debug(json.dumps({"boxes": [l["box"] for l in b["lines"]], "size": round(b["size"], 1), "weight": b["weight"],
+                              "text": b["text"], "translation": b["translation"], "skip": unchanged(b)}, ensure_ascii=False))
+        blocks = [b for b in blocks if not unchanged(b)]
+        result = render(cfg, img, blocks, boxes)
+        if args.output:
+            result.save(args.output)
+            note.send(f"Saved to {args.output}", timeout=4000, final=True)
+        else:
+            buf = io.BytesIO()
+            result.save(buf, "PNG")
+            subprocess.run(cfg["clipboard_command"], input=buf.getvalue(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            note.send("Translated image copied to the clipboard.", timeout=4000, final=True)
+        return 0
+    except requests.RequestException as e:
+        note.send(f"Ollama request failed: {e}", urgency="critical", final=True)
+        return 1
+    except Exception as e:
+        note.send(f"Failed: {e}", urgency="critical", final=True)
+        raise
+    finally:
+        if captured:
+            os.unlink(path)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

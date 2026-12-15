@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Translate Screenshot
+GenericName=Screenshot Translator
+Comment=Translate the text in a screenshot and copy the translated image
+Icon=preferences-desktop-locale
+Exec=spectacle-translate %f
+MimeType=image/png;image/jpeg;image/webp;
+Categories=Utility;Graphics;
+Terminal=false
