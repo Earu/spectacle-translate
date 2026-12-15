@@ -1,6 +1,6 @@
 # spectacle-translate
 
-Translate the text in a screenshot and copy the translation into the clipboard.
+Translate a screenshot and copy the translation into the clipboard.
 
 ## Dependencies
 
