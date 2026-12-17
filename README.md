@@ -6,7 +6,7 @@ Translate a screenshot and copy the translation into the clipboard.
 
 - Python 3 with OpenCV, onnxruntime, NumPy, Pillow, requests and PyYAML
 - fontconfig (`fc-match`) and a font covering the source and target scripts, by default Noto Sans CJK
-- An Ollama server with the model pulled
+- An Ollama server with the model pulled. It must accept images (gemma3 4B and up) for scripts PP-OCRv6 cannot read, or `vision_model` must name one that does
 - Defaults that can be swapped in the config: Spectacle (capture), `wl-copy` (clipboard), `notify-send` and `gdbus` (notifications)
 
 Arch Linux:
@@ -62,7 +62,9 @@ Optional, `$XDG_CONFIG_HOME/spectacle-translate/config.json` (`~/.config` by def
   "min_confidence": 0.6,
   "capture_command": ["spectacle", "-r", "-b", "-n", "-o", "{output}"],
   "clipboard_command": ["wl-copy", "--type", "image/png"],
-  "notifications": true
+  "notifications": true,
+  "vision_fallback": true,
+  "vision_model": ""
 }
 ```
 
@@ -79,12 +81,15 @@ Optional, `$XDG_CONFIG_HOME/spectacle-translate/config.json` (`~/.config` by def
 | `capture_command` | Run when no image is given. `{output}` is replaced with the PNG path it must write. |
 | `clipboard_command` | Receives the PNG on stdin. On X11: `["xclip", "-selection", "clipboard", "-t", "image/png"]`. |
 | `notifications` | `false` prints progress to stderr, same as `-q`. |
+| `vision_fallback` | Send text lines PP-OCRv6 cannot read (Korean, Cyrillic, Arabic, Thai, Devanagari...) to the vision model for transcription. |
+| `vision_model` | Ollama model for the fallback. Empty means `model`. |
 
 Unknown keys are rejected.
 
 ## Limits
 
-- No Korean, Cyrillic, Arabic, Thai or Devanagari recognition: PP-OCRv6 does not cover them (PaddleOCR has separate v5 models per script).
+- Scripts outside PP-OCRv6 (Chinese, Japanese, Latin) rely on the vision model, which is slower and less exact. Near-square boxes (icons, single glyphs) are not sent to it.
+- Cyrillic or Greek lines made only of Latin look-alike letters (`КРТІ`) are converted only when another line of the screenshot needed the vision model.
 - One text color per paragraph, so inline links take the paragraph color.
 - Small models (gemma3 4B) leave occasional fragments untranslated and translate OCR errors literally.
 - Translations longer than the original are shrunk to fit, down to 55% of the original size.

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import base64
 import io
 import json
 import os
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
@@ -37,8 +39,15 @@ DEFAULTS = {
     "capture_command": ["spectacle", "-r", "-b", "-n", "-o", "{output}"],
     "clipboard_command": ["wl-copy", "--type", "image/png"],
     "notifications": True,
+    "vision_fallback": True,
+    "vision_model": "",
 }
 WEIGHTS = ("Regular", "Medium", "Bold", "Black")
+VISION_BATCH = 8
+LOOKALIKES = {
+    "CYRILLIC": ("ABCEHIKMOPTXYaceiopxy", "АВСЕНІКМОРТХУасеіорху"),
+    "GREEK": ("ABEHIKMNOPTXYZov", "ΑΒΕΗΙΚΜΝΟΡΤΧΥΖον"),
+}
 DEBUG = False
 
 
@@ -142,11 +151,14 @@ def detect_lines(cfg, img):
     return boxes
 
 
-def ollama(cfg, prompt, max_tokens):
+def ollama(cfg, prompt, max_tokens, images=None, model=None):
     start = time.monotonic()
+    message = {"role": "user", "content": prompt}
+    if images:
+        message["images"] = images
     r = requests.post(cfg["ollama_url"].rstrip("/") + "/api/chat", json={
-        "model": cfg["model"],
-        "messages": [{"role": "user", "content": prompt}],
+        "model": model or cfg["model"],
+        "messages": [message],
         "stream": False,
         "options": {"temperature": cfg["temperature"], "num_predict": max_tokens},
     }, timeout=cfg["timeout"])
@@ -161,9 +173,18 @@ def oriented(img, box, k):
     return np.ascontiguousarray(np.rot90(img[y1:y2, x1:x2], k))
 
 
+@lru_cache(maxsize=None)
+def rec_chars(models_dir):
+    with open(os.path.join(models_dir, "rec_dict.txt"), encoding="utf-8") as f:
+        return [""] + f.read().split("\n") + [" "]
+
+
+def readable(cfg, text, conf):
+    return bool(text) and conf >= cfg["min_confidence"] and (len(text) > 1 or conf >= 0.95)
+
+
 def recognize(cfg, img, boxes):
-    with open(os.path.join(cfg["models_dir"], "rec_dict.txt"), encoding="utf-8") as f:
-        chars = [""] + f.read().split("\n") + [" "]
+    chars = rec_chars(cfg["models_dir"])
     rec = session(cfg, "rec.onnx")
     jobs = []
     for i, (x1, y1, x2, y2) in enumerate(boxes):
@@ -188,6 +209,73 @@ def recognize(cfg, img, boxes):
             conf = float(np.mean(probs[keep])) if keep else 0.0
             if conf > results[i][1]:
                 results[i] = (text, conf, k)
+    return results
+
+
+def squared_png(crop):
+    h, w = crop.shape[:2]
+    side = max(h, w)
+    canvas = np.empty((side, side, 3), np.uint8)
+    canvas[:] = crop_colors(crop)[0].astype(np.uint8)
+    y, x = (side - h) // 2, (side - w) // 2
+    canvas[y:y + h, x:x + w] = crop
+    return base64.b64encode(cv2.imencode(".png", canvas[:, :, ::-1])[1].tobytes()).decode()
+
+
+def vision_chunk(cfg, crops):
+    prompt = (
+        f"Each of the {len(crops)} images shows one line of text cut from a screenshot. "
+        "Transcribe the text in each image exactly as written, in its original script and language. Do not translate. "
+        "If an image has no readable text, leave its answer empty.\n"
+        f'Answer with exactly {len(crops)} lines, one per image, in the same order, formatted as "<number>| <text>", and nothing else.'
+    )
+    out = [""] * len(crops)
+    for line in ollama(cfg, prompt, 50 + 64 * len(crops), [squared_png(c) for c in crops], cfg["vision_model"] or cfg["model"]).splitlines():
+        m = re.match(r"\s*(\d+)\s*\|(.*)", line)
+        if m and 1 <= int(m.group(1)) <= len(crops):
+            out[int(m.group(1)) - 1] = m.group(2).strip()
+    return out
+
+
+def vision_read(cfg, img, boxes, results, indices):
+    crops = [oriented(img, boxes[i], results[i][2]) for i in indices]
+    chunks = [crops[n:n + VISION_BATCH] for n in range(0, len(crops), VISION_BATCH)]
+    try:
+        with ThreadPoolExecutor(cfg["parallel"]) as pool:
+            texts = [t for out in pool.map(lambda c: vision_chunk(cfg, c), chunks) for t in out]
+    except requests.RequestException as e:
+        debug(f"vision fallback failed: {e}")
+        return {}
+    return dict(zip(indices, texts))
+
+
+def vision_fallback(cfg, img, boxes, results):
+    if not cfg["vision_fallback"]:
+        return results
+    known = set(rec_chars(cfg["models_dir"]))
+    foreign = lambda t: any(not ch.isspace() and ch not in known for ch in t)
+    results = list(results)
+    sides = [sorted((x2 - x1, y2 - y1)) for x1, y1, x2, y2 in boxes]
+    failed = [i for i, (text, conf, _) in enumerate(results)
+              if not readable(cfg, text, conf) and sides[i][0] >= 10 and sides[i][1] >= 1.5 * sides[i][0]]
+    if not failed:
+        return results
+    debug(f"vision fallback for {len(failed)} lines")
+    read = vision_read(cfg, img, boxes, results, failed)
+    for i, text in read.items():
+        debug(f"vision {boxes[i]} {results[i][0]!r} -> {text!r}")
+        if text:
+            results[i] = (text, 1.0, results[i][2])
+    scripts = [unicodedata.name(ch, "").split(" ")[0] for t in read.values() if foreign(t) for ch in t if ch.isalpha()]
+    script = max(set(scripts), key=scripts.count) if scripts else None
+    if script not in LOOKALIKES:
+        return results
+    table = str.maketrans(*LOOKALIKES[script])
+    for i, (text, conf, k) in enumerate(results):
+        letters = [ch for ch in text if ch.isalpha()]
+        if i not in read and readable(cfg, text, conf) and letters and all(ch in LOOKALIKES[script][0] for ch in letters):
+            debug(f"lookalike {boxes[i]} {text!r} -> {text.translate(table)!r}")
+            results[i] = (text.translate(table), conf, k)
     return results
 
 
@@ -275,7 +363,7 @@ def analyze(cfg, img, boxes, results):
     face = font_face(cfg)
     lines = []
     for box, (text, conf, k) in zip(boxes, results):
-        if not text or conf < cfg["min_confidence"] or (len(text) == 1 and conf < 0.95):
+        if not readable(cfg, text, conf):
             debug(f"dropped {box} {text!r} confidence={conf:.2f}")
             continue
         crop = oriented(img, box, k)
@@ -614,7 +702,7 @@ def main():
         img = np.array(Image.open(path).convert("RGB"))
         note.send("Detecting text...")
         boxes = detect_lines(cfg, img)
-        lines = analyze(cfg, img, boxes, recognize(cfg, img, boxes)) if boxes else []
+        lines = analyze(cfg, img, boxes, vision_fallback(cfg, img, boxes, recognize(cfg, img, boxes))) if boxes else []
         blocks = group_blocks(lines, font_face(cfg))
         if not blocks:
             note.send("No readable text found in the image.", timeout=4000, final=True)
